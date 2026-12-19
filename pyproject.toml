@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tongwen"
+version = "0.1.0"
+description = "One script for every agent: read-only cross-agent configuration doctor with dry-run sync plans. No new format, no silent overwrites."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Ade-hale" }]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Ade-hale/tongwen"
+Repository = "https://github.com/Ade-hale/tongwen"
+
+[project.scripts]
+tongwen = "tongwen.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
