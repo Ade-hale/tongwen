@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/Ade-hale/tongwen/actions/workflows/test.yml"><img src="https://github.com/Ade-hale/tongwen/actions/workflows/test.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/python-%E2%89%A53.10-blue" alt="Python ≥ 3.10">
+  <img src="https://img.shields.io/badge/python-%E2%89%A53.12-blue" alt="Python ≥ 3.12">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT">
   <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Zero dependencies">
 </p>
@@ -105,4 +105,4 @@ Configuration tiers (free / warn-on-change / locked) are in the
   (never/always); semantic contradictions are out of reach.
 - DSH format unverified, inventory only; MCP entry-level merge not done.
 - PyPI not published yet; install from source for now.
-  Python >= 3.10, zero dependencies, MIT.
+  Python >= 3.12, zero dependencies, MIT.

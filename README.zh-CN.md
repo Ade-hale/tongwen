@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/Ade-hale/tongwen/actions/workflows/test.yml"><img src="https://github.com/Ade-hale/tongwen/actions/workflows/test.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/python-%E2%89%A53.10-blue" alt="Python ≥ 3.10">
+  <img src="https://img.shields.io/badge/python-%E2%89%A53.12-blue" alt="Python ≥ 3.12">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT">
   <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Zero dependencies">
 </p>
@@ -98,4 +98,4 @@ flowchart LR
 - 规则冲突只识别显式指令极性（never/always、禁止/必须），
   语义矛盾查不出。
 - DSH 格式未验证，仅清点；MCP 条目级合并未做。
-- PyPI 尚未发布，现阶段从源码安装。Python ≥3.10，零依赖，MIT。
+- PyPI 尚未发布，现阶段从源码安装。Python ≥3.12，零依赖，MIT。
