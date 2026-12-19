@@ -5,8 +5,12 @@ import json
 import os
 import re
 import shutil
-import tomllib
 from dataclasses import asdict, dataclass, field
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: use the built-in fallback parser below
+    tomllib = None  # type: ignore[assignment]
 from datetime import datetime
 from pathlib import Path
 
@@ -30,6 +34,317 @@ LOCKED_KEYS = {
     "overwrite_conflicts", "force", "skip_backup",
 }
 ALLOWED_CONFIG_KEYS = {"source", "targets", "strict", "backup_dir"}
+
+
+class _TomlDecodeError(ValueError):
+    """Raised for invalid TOML on every supported Python version."""
+
+
+class _TomlFallbackParser:
+    """Minimal TOML parser for Python 3.10, where tomllib does not exist.
+
+    Covers the shapes agent config files actually use: table and
+    array-of-table headers, dotted keys, basic/literal (incl. multiline)
+    strings, booleans, numbers, arrays and inline tables. Anything else
+    raises _TomlDecodeError so callers report a clean bad-toml finding
+    instead of crashing.
+    """
+
+    _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+    _NUMBER = re.compile(
+        r"[+-]?(?:0[xX][0-9A-Fa-f_]+|0[oO][0-7_]+|0[bB][01_]+|"
+        r"(?:\d[\d_]*)?(?:\.\d[\d_]*)?(?:[eE][+-]?\d[\d_]*)?|inf|nan)")
+    _DATE = re.compile(r"\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?"
+                       r"|\d{2}:\d{2}:\d{2}(?:\.\d+)?")
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.pos = 0
+        self.root: dict = {}
+        self.current = self.root
+        self.defined_tables: set[tuple] = set()
+
+    def error(self, msg: str) -> _TomlDecodeError:
+        line = self.text.count("\n", 0, self.pos) + 1
+        return _TomlDecodeError(f"{msg} (line {line})")
+
+    def peek(self) -> str:
+        return self.text[self.pos] if self.pos < len(self.text) else ""
+
+    def skip_ws_comments_newlines(self) -> None:
+        while self.pos < len(self.text):
+            ch = self.text[self.pos]
+            if ch in " \t\r\n":
+                self.pos += 1
+            elif ch == "#":
+                while self.pos < len(self.text) and self.text[self.pos] != "\n":
+                    self.pos += 1
+            else:
+                return
+
+    def skip_inline_ws(self) -> None:
+        while self.peek() in (" ", "\t"):
+            self.pos += 1
+
+    def expect(self, ch: str) -> None:
+        if self.peek() != ch:
+            raise self.error(f"expected {ch!r}")
+        self.pos += 1
+
+    def parse(self) -> dict:
+        while True:
+            self.skip_ws_comments_newlines()
+            if self.pos >= len(self.text):
+                return self.root
+            if self.peek() == "[":
+                self.parse_header()
+            else:
+                self.parse_keyval(self.current)
+            self.end_of_line()
+
+    def end_of_line(self) -> None:
+        self.skip_inline_ws()
+        if self.peek() == "#":
+            while self.pos < len(self.text) and self.text[self.pos] != "\n":
+                self.pos += 1
+        if self.pos < len(self.text) and self.text[self.pos] not in "\r\n":
+            raise self.error("unexpected trailing characters")
+
+    def parse_key(self) -> list[str]:
+        parts = []
+        while True:
+            self.skip_inline_ws()
+            ch = self.peek()
+            if ch in ("\"", "'"):
+                parts.append(self.parse_string())
+            else:
+                m = self._BARE_KEY.match(self.text, self.pos)
+                if not m:
+                    raise self.error("expected a key")
+                parts.append(m.group(0))
+                self.pos = m.end()
+            self.skip_inline_ws()
+            if self.peek() == ".":
+                self.pos += 1
+                continue
+            return parts
+
+    def descend(self, parts: list[str], create_list: bool = False) -> dict:
+        node = self.root
+        for i, part in enumerate(parts):
+            last = i == len(parts) - 1
+            existing = node.get(part)
+            if last and create_list:
+                if existing is None:
+                    existing = []
+                    node[part] = existing
+                if not isinstance(existing, list):
+                    raise self.error(f"'{part}' is not an array of tables")
+                existing.append({})
+                return existing[-1]
+            if existing is None:
+                existing = {}
+                node[part] = existing
+            if isinstance(existing, list):
+                if not existing or not isinstance(existing[-1], dict):
+                    raise self.error(f"'{part}' is not a table")
+                existing = existing[-1]
+            if not isinstance(existing, dict):
+                raise self.error(f"'{part}' is not a table")
+            node = existing
+        return node
+
+    def parse_header(self) -> None:
+        self.expect("[")
+        is_array = self.peek() == "["
+        if is_array:
+            self.pos += 1
+        parts = self.parse_key()
+        self.skip_inline_ws()
+        self.expect("]")
+        if is_array:
+            self.expect("]")
+            self.current = self.descend(parts, create_list=True)
+        else:
+            marker = tuple(parts)
+            if marker in self.defined_tables:
+                raise self.error(f"duplicate table '{'.'.join(parts)}'")
+            self.defined_tables.add(marker)
+            self.current = self.descend(parts)
+
+    def parse_keyval(self, table: dict) -> None:
+        parts = self.parse_key()
+        self.skip_inline_ws()
+        self.expect("=")
+        self.skip_inline_ws()
+        value = self.parse_value()
+        node = table
+        for part in parts[:-1]:
+            existing = node.get(part)
+            if existing is None:
+                existing = {}
+                node[part] = existing
+            if not isinstance(existing, dict):
+                raise self.error(f"'{part}' is not a table")
+            node = existing
+        if parts[-1] in node:
+            raise self.error(f"duplicate key '{parts[-1]}'")
+        node[parts[-1]] = value
+
+    def parse_value(self):
+        ch = self.peek()
+        if ch in ("\"", "'"):
+            return self.parse_string()
+        if ch == "[":
+            return self.parse_array()
+        if ch == "{":
+            return self.parse_inline_table()
+        for word, val in (("true", True), ("false", False)):
+            if self.text.startswith(word, self.pos):
+                end = self.pos + len(word)
+                if end >= len(self.text) or not (self.text[end].isalnum() or self.text[end] == "_"):
+                    self.pos = end
+                    return val
+        m = self._DATE.match(self.text, self.pos)
+        if m and ("-" in m.group(0) or ":" in m.group(0)):
+            self.pos = m.end()
+            return m.group(0)  # dates kept as text; config checks never use them
+        m = self._NUMBER.match(self.text, self.pos)
+        if m and m.group(0) not in ("", "+", "-"):
+            raw = m.group(0)
+            self.pos = m.end()
+            return self._number(raw)
+        raise self.error("expected a value")
+
+    def _number(self, raw: str):
+        cleaned = raw.replace("_", "")
+        try:
+            sign = 1
+            body = cleaned
+            if body[:1] in "+-":
+                sign = -1 if body[0] == "-" else 1
+                body = body[1:]
+            if body.lower().startswith("0x"):
+                return sign * int(body, 16)
+            if body.lower().startswith("0o"):
+                return sign * int(body, 8)
+            if body.lower().startswith("0b"):
+                return sign * int(body, 2)
+            if any(c in body for c in ".eE") or body in ("inf", "nan"):
+                return sign * float(body)
+            return sign * int(body)
+        except ValueError:
+            raise self.error(f"invalid number {raw!r}")
+
+    def parse_string(self) -> str:
+        quote = self.peek()
+        triple = self.text.startswith(quote * 3, self.pos)
+        if triple:
+            self.pos += 3
+            if self.peek() == "\n":
+                self.pos += 1
+            end = self.text.find(quote * 3, self.pos)
+            if end < 0:
+                raise self.error("unterminated string")
+            raw = self.text[self.pos:end]
+            self.pos = end + 3
+            return self._unescape(raw) if quote == '"' else raw
+        self.pos += 1
+        out = []
+        while True:
+            ch = self.peek()
+            if ch == "" or ch == "\n":
+                raise self.error("unterminated string")
+            if ch == quote:
+                self.pos += 1
+                raw = "".join(out)
+                return self._unescape(raw) if quote == '"' else raw
+            if quote == '"' and ch == "\\":
+                out.append(self.text[self.pos:self.pos + 2])
+                self.pos += 2
+            else:
+                out.append(ch)
+                self.pos += 1
+
+    def _unescape(self, raw: str) -> str:
+        escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\",
+                   "b": "\b", "f": "\f", "e": "\x1b"}
+        out = []
+        i = 0
+        while i < len(raw):
+            ch = raw[i]
+            if ch != "\\":
+                out.append(ch)
+                i += 1
+                continue
+            if i + 1 >= len(raw):
+                raise self.error("dangling escape in string")
+            nxt = raw[i + 1]
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+            elif nxt == "u":
+                out.append(chr(int(raw[i + 2:i + 6], 16)))
+                i += 6
+            elif nxt == "U":
+                out.append(chr(int(raw[i + 2:i + 10], 16)))
+                i += 10
+            elif nxt in " \t\r\n":  # line-ending backslash in multiline strings
+                i += 1
+                while i < len(raw) and raw[i] in " \t\r\n":
+                    i += 1
+            else:
+                raise self.error(f"invalid escape \\{nxt}")
+        return "".join(out)
+
+    def parse_array(self) -> list:
+        self.expect("[")
+        out = []
+        while True:
+            self.skip_ws_comments_newlines()
+            if self.peek() == "]":
+                self.pos += 1
+                return out
+            if self.pos >= len(self.text):
+                raise self.error("unterminated array")
+            out.append(self.parse_value())
+            self.skip_ws_comments_newlines()
+            if self.peek() == ",":
+                self.pos += 1
+            elif self.peek() != "]":
+                raise self.error("expected ',' or ']' in array")
+
+    def parse_inline_table(self) -> dict:
+        self.expect("{")
+        out: dict = {}
+        self.skip_inline_ws()
+        if self.peek() == "}":
+            self.pos += 1
+            return out
+        while True:
+            self.parse_keyval(out)
+            self.skip_inline_ws()
+            if self.peek() == ",":
+                self.pos += 1
+                self.skip_inline_ws()
+            elif self.peek() == "}":
+                self.pos += 1
+                return out
+            else:
+                raise self.error("expected ',' or '}' in inline table")
+
+
+def _parse_toml_fallback(text: str) -> dict:
+    return _TomlFallbackParser(text).parse()
+
+
+def _loads_toml(text: str) -> dict:
+    if tomllib is not None:
+        try:
+            return tomllib.loads(text)
+        except tomllib.TOMLDecodeError as exc:
+            raise _TomlDecodeError(str(exc)) from exc
+    return _parse_toml_fallback(text)
 
 
 @dataclass
@@ -171,8 +486,8 @@ def doctor(root: Path) -> tuple[list[Item], list[Finding]]:
                 findings.append(Finding("error", "bad-json", f"Invalid JSON at line {exc.lineno}.", it.path))
         if p.suffix == ".toml":
             try:
-                tomllib.loads(text)
-            except tomllib.TOMLDecodeError:
+                _loads_toml(text)
+            except _TomlDecodeError:
                 findings.append(Finding("error", "bad-toml", "Invalid TOML.", it.path))
         # secrets: report location only, never the value
         for lineno, line in enumerate(text.splitlines(), 1):
@@ -286,10 +601,10 @@ def apply_plan(root: Path, actions: list[Action], backup_dir: Path | None = None
 def validate_config(path: Path) -> list[Finding]:
     findings: list[Finding] = []
     try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
+        data = _loads_toml(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return [Finding("error", "missing", "Config file does not exist.", str(path))]
-    except tomllib.TOMLDecodeError:
+    except _TomlDecodeError:
         return [Finding("error", "bad-toml", "Invalid TOML.", str(path))]
     for key, value in data.items():
         norm = key.lower().replace("-", "_")
